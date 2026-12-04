@@ -1,0 +1,3 @@
+interface:
+  display_name: "项目记忆"
+  short_description: "创建、检索和维护可跨会话交接的项目记忆、错误图鉴和经验"
