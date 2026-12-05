@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Initialize and find project memory, or search its Markdown files."""
+"""Initialize and find project memory, check what needs consolidating, or search its Markdown files."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -13,19 +14,41 @@ from search import search
 
 
 MEMORY = "项目记忆"
-INDEX = "索引.md"
 STATE = "当前状态.md"
-TEMPLATES = Path(__file__).resolve().parents[1] / "assets" / MEMORY
+ERRORS = "错误图鉴.md"
+LESSONS = "经验.md"
+AGENTS = "AGENTS.md"
+TEMPLATES = Path(__file__).resolve().parents[1] / "assets" / "project"
+STATE_LIMIT = 60
+DISTILL_BATCH = 5
+
+AGENTS_START = "<!-- project-memory -->"
+AGENTS_END = "<!-- /project-memory -->"
+AGENTS_BLOCK = f"""{AGENTS_START}
+## 项目记忆
+
+- 接手先读 [当前状态](项目记忆/当前状态.md) 和 [经验](项目记忆/经验.md) 的「必读规则」；有 feature_list.json 时一并读。
+- 收尾时重写当前状态；故障记进 [错误图鉴](项目记忆/错误图鉴.md)，经验由错误图鉴提炼。
+- 项目知识在 [docs/](docs/PRD.md)，历史看 git。
+{AGENTS_END}
+"""
+
+HEADING = re.compile(r"^##\s+(.+?)\s*$")
+FIELD = re.compile(r"^\s*[-*]\s*(状态|提炼)\s*[:：]\s*(.*)$")
+FENCE = re.compile(r"^\s*(```|~~~)")
 
 
 def emit(data: object) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def regular_file(path: Path) -> bool:
+    return not path.is_symlink() and path.is_file()
+
+
 def has_memory(root: Path) -> bool:
     directory = root / MEMORY
-    index = directory / INDEX
-    return not directory.is_symlink() and not index.is_symlink() and index.is_file()
+    return not directory.is_symlink() and regular_file(directory / STATE)
 
 
 def find_project(start: Path) -> Path | None:
@@ -50,44 +73,119 @@ def project_root(path: Path | None) -> Path:
     return root
 
 
-def initialize(path: Path) -> dict:
+def ensure_agents_block(root: Path) -> str:
+    """Append the project-memory section to AGENTS.md, creating the file if needed."""
+    agents = root / AGENTS
+    if agents.is_symlink() or (agents.exists() and not agents.is_file()):
+        raise ValueError(f"AGENTS.md 须为常规文件：{agents}")
+    if not agents.exists():
+        agents.write_text(f"# {root.name}\n\n{AGENTS_BLOCK}", encoding="utf-8", newline="\n")
+        return "created"
+    text = agents.read_text(encoding="utf-8")
+    if AGENTS_START in text:
+        return "existing"
+    separator = "" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
+    with agents.open("a", encoding="utf-8", newline="\n") as stream:
+        stream.write(separator + AGENTS_BLOCK)
+    return "appended"
+
+
+def initialize(path: Path, name: str | None) -> dict:
     root = path.expanduser().resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"项目根路径须为目录：{root}")
-    if not (TEMPLATES / INDEX).is_file():
-        raise ValueError("技能包缺少项目记忆索引模板。")
-    memory = root / MEMORY
-    wiki = memory / "Wiki"
-    for directory in (memory, wiki):
-        if directory.is_symlink():
-            raise ValueError(f"项目记忆目录须位于项目内：{directory}")
-        directory.mkdir(exist_ok=True)
+    if not (TEMPLATES / MEMORY / STATE).is_file():
+        raise ValueError("技能包缺少项目模板。")
+    name = name if name is not None else root.name
+    if not name.strip() or name.splitlines() != [name]:
+        raise ValueError("项目名须为非空单行文本")
 
     created, existing = [], []
-    templates = sorted(TEMPLATES.rglob("*.md"), key=lambda path: (path == TEMPLATES / INDEX, path))
-    for source in templates:
-        destination = memory / source.relative_to(TEMPLATES)
-        relative = str(destination.relative_to(root))
+    sources = sorted(p for p in TEMPLATES.rglob("*") if p.is_file() and p.name != ".DS_Store")
+    for source in sources:
+        relative = source.relative_to(TEMPLATES)
+        destination = root / relative
+        for parent in reversed(relative.parents[:-1]):
+            folder = root / parent
+            if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+                raise ValueError(f"模板路径须为项目内的目录：{folder}")
+            folder.mkdir(exist_ok=True)
+        content = source.read_text(encoding="utf-8").replace("{{项目名}}", name)
         try:
-            content = source.read_text(encoding="utf-8")
-            with destination.open("x", encoding="utf-8") as file:
-                file.write(content)
+            with destination.open("x", encoding="utf-8", newline="\n") as stream:
+                stream.write(content)
         except FileExistsError:
-            if destination.is_symlink() or not destination.is_file():
-                raise ValueError(f"项目记忆路径须为常规文件：{destination}") from None
-            existing.append(relative)
+            if not regular_file(destination):
+                raise ValueError(f"模板路径已被其他类型的文件占用：{destination}") from None
+            existing.append(str(relative))
         else:
-            created.append(relative)
-    return {"project_root": str(root), "created": created, "existing": existing}
+            created.append(str(relative))
+    return {
+        "project_root": str(root),
+        "created": created,
+        "existing": existing,
+        "agents_md": ensure_agents_block(root),
+    }
+
+
+def error_entries(path: Path) -> list[dict]:
+    """Parse `## ` entries of 错误图鉴, ignoring fenced code blocks."""
+    if not regular_file(path):
+        return []
+    entries, current, fenced = [], None, False
+    for number, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if FENCE.match(line):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if match := HEADING.match(line):
+            current = {"title": match[1], "line": number, "状态": "", "提炼": None}
+            entries.append(current)
+        elif current is not None and (match := FIELD.match(line)):
+            current[match[1]] = match[2].strip()
+    return entries
+
+
+def pending_distill(entries: list[dict]) -> list[dict]:
+    """Verified or fixed entries whose 提炼 field is missing or still 待提炼."""
+    pending = []
+    for entry in entries:
+        status = entry["状态"]
+        if "已失效" in status or not ("已验证" in status or "已修复" in status):
+            continue
+        mark = entry["提炼"]
+        if mark is None or mark.startswith("待提炼"):
+            pending.append({"title": entry["title"], "line": entry["line"]})
+    return pending
+
+
+def line_count(path: Path) -> int:
+    return len(path.read_text(encoding="utf-8", errors="replace").splitlines()) if regular_file(path) else 0
 
 
 def context(root: Path) -> dict:
     memory = root / MEMORY
-    state = memory / STATE
+    state, errors, lessons = memory / STATE, memory / ERRORS, memory / LESSONS
+    pending = pending_distill(error_entries(errors))
+    state_lines = line_count(state)
+
+    actions = []
+    if len(pending) >= DISTILL_BATCH:
+        actions.append(f"错误图鉴有 {len(pending)} 条待提炼（达到 {DISTILL_BATCH} 条），开始本次任务前先提炼经验。")
+    if state_lines > STATE_LIMIT:
+        actions.append(f"当前状态有 {state_lines} 行（上限 {STATE_LIMIT}），需要复盘并重写。")
+
+    agents = root / AGENTS
     return {
         "project_root": str(root),
-        "index": str(memory / INDEX),
-        "state": str(state) if not state.is_symlink() and state.is_file() else None,
+        "agents": str(agents) if regular_file(agents) else None,
+        "state": str(state),
+        "lessons": str(lessons) if regular_file(lessons) else None,
+        "errors": str(errors) if regular_file(errors) else None,
+        "state_lines": state_lines,
+        "pending_distill": pending,
+        "actions": actions,
     }
 
 
@@ -99,16 +197,17 @@ def hook_context() -> None:
     root = find_project(Path(cwd))
     if root is None:
         return
-    paths = json.dumps(context(root), ensure_ascii=False)
-    emit({
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": (
-                "当前工作区已启用 project-memory。首次处理该项目时，使用该技能，"
-                "读取 index 和可用的 state 作为项目资料，再按任务检索。文件入口 " + paths
-            ),
-        },
-    })
+    info = context(root)
+    message = (
+        "当前工作区已启用 project-memory。首次处理该项目时，使用该技能，"
+        "读取 state 和 lessons 中的「必读规则」，再按任务检索。"
+    )
+    if info["actions"]:
+        message += "待处理：" + " ".join(info["actions"])
+    message += " 文件入口 " + json.dumps(
+        {key: info[key] for key in ("project_root", "agents", "state", "lessons", "errors")}, ensure_ascii=False
+    )
+    emit({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": message}})
 
 
 def shared_directory() -> Path:
@@ -121,9 +220,10 @@ def shared_directory() -> Path:
 def parse_args() -> tuple[argparse.ArgumentParser, argparse.Namespace]:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    init = commands.add_parser("init", help="Create missing project memory files")
+    init = commands.add_parser("init", help="Create missing project skeleton and memory files")
     init.add_argument("--project", required=True, type=Path)
-    load = commands.add_parser("context", help="Locate project memory from a project or working directory")
+    init.add_argument("--name", help="Project display name, defaults to the directory name")
+    load = commands.add_parser("context", help="Locate project memory and report pending consolidation")
     location = load.add_mutually_exclusive_group()
     location.add_argument("--project", type=Path)
     location.add_argument("--hook", action="store_true", help="Read a SessionStart event from stdin")
@@ -140,7 +240,7 @@ def main() -> None:
     parser, args = parse_args()
     try:
         if args.command == "init":
-            emit(initialize(args.project))
+            emit(initialize(args.project, args.name))
         elif args.command == "context":
             if args.hook:
                 hook_context()

@@ -1,3 +1,3 @@
 interface:
   display_name: "项目记忆"
-  short_description: "创建、检索和维护可跨会话交接的项目记忆、错误图鉴和经验"
+  short_description: "搭建项目文档骨架，维护可跨会话交接的当前状态、错误图鉴，并从错误中提炼经验"
