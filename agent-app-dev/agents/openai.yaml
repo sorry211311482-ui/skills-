@@ -1,0 +1,3 @@
+interface:
+  display_name: "Agent 应用与规格开发"
+  short_description: "PRD 定验收、spec 驱动、评估先行、增量交付，内置项目记忆并将失败提炼为经验与回归用例"
